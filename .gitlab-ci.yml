@@ -1,0 +1,28 @@
+# Three pipelines in this file:
+#   1. Infrastructure as code: validate, plan, apply (ci/iac-ci.yml)
+#   2. Build and deploy from the main branch, blue-green (ci/app-deploy-ci.yml)
+#   3. Maintenance page switch at the ALB level (ci/maintenance-ci.yml)
+#
+# Both use the GitLab OIDC token to assume an AWS role. No long lived keys.
+
+stages:
+  - validate
+  - plan
+  - infra
+  - build
+  - standby
+  - live
+  - maintenance
+
+include:
+  - local: ci/templates.yml
+  - local: ci/iac-ci.yml
+  - local: ci/app-deploy-ci.yml
+  - local: ci/maintenance-ci.yml
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH

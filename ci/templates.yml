@@ -1,0 +1,33 @@
+variables:
+  TF_DIR: iac
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "0"
+  TF_CLI_ARGS: "-no-color"
+  HEALTH_PATH: "/health"
+  # Must match "${project}-${environment}" from the Terraform variables.
+  ECR_REPOSITORY: "webapp-prod"
+
+# Terraform image with the tools the scripts need.
+.terraform_job:
+  image:
+    name: hashicorp/terraform:1.9.8
+    entrypoint: [""]
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://gitlab.com
+  before_script:
+    - apk add --no-cache aws-cli jq curl bash >/dev/null
+    - . ./scripts/assume-role.sh
+    - terraform -chdir="$TF_DIR" version
+
+# Docker image for the build job.
+.docker_job:
+  image:
+    name: docker:27
+    entrypoint: [""]
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://gitlab.com
+  before_script:
+    - apk add --no-cache aws-cli jq curl >/dev/null
+    - . ./scripts/assume-role.sh

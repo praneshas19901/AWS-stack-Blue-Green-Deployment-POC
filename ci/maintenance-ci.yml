@@ -1,0 +1,64 @@
+# Pipeline 3 of 3: maintenance page.
+#
+#   1. maintenance:publish  build the static page image and push it to both
+#                           regional ECR repos (manual, default branch only)
+#   2. maintenance:toggle   manual. Run it once: the production listener of
+#                           both ALBs forwards to the maintenance page.
+#                           Run it again: the live website comes back.
+#
+# The switch is at the ALB level. Both colors and both ECS services stay as
+# they are, so the website comes back at once with no new deployment.
+
+maintenance:publish:
+  extends: .docker_job
+  stage: maintenance
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  services:
+    - name: docker:27-dind
+      alias: docker
+  script:
+    - ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+    - docker build -t "maintenance:${CI_COMMIT_SHORT_SHA}" ./maintenance
+    - |
+      for region in "${PRIMARY_REGION}" "${SECONDARY_REGION}"; do
+        registry="${ACCOUNT_ID}.dkr.ecr.${region}.amazonaws.com"
+        aws ecr get-login-password --region "$region" \
+          | docker login --username AWS --password-stdin "$registry"
+        image="${registry}/${ECR_REPOSITORY}:maintenance-${CI_COMMIT_SHORT_SHA}"
+        docker tag "maintenance:${CI_COMMIT_SHORT_SHA}" "$image"
+        docker push "$image"
+        docker tag "$image" "${registry}/${ECR_REPOSITORY}:maintenance"
+        docker push "${registry}/${ECR_REPOSITORY}:maintenance"
+        echo "pushed $image"
+      done
+    - echo "MAINTENANCE_IMAGE_TAG=maintenance-${CI_COMMIT_SHORT_SHA}" > maintenance.env
+  artifacts:
+    reports:
+      dotenv: maintenance.env
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - maintenance/**/*
+      when: manual
+      allow_failure: true
+
+# Toggle the ALB listener between the live color and the maintenance page.
+maintenance:toggle:
+  extends: .terraform_job
+  stage: maintenance
+  needs:
+    - job: maintenance:publish
+      artifacts: true
+      optional: true
+  environment:
+    name: maintenance
+  script:
+    - ./scripts/maintenance.sh toggle
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: false

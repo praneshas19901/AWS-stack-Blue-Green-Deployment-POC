@@ -1,0 +1,85 @@
+# Pipeline 2 of 2: build and deploy from the main (default) branch only.
+#
+#   1. app:build        build the image and push it to both regional ECR repos
+#   2. deploy:standby   deploy the image to the standby color (green or blue)
+#                       and test it through the ALB test listener
+#   3. deploy:switch    manual. Move the production listener to that color
+#   4. deploy:rollback  manual. Move the production listener back
+#
+# Only one color receives production traffic. The other color always stays
+# warm, so a switch or a rollback takes seconds and needs no new tasks.
+
+app:build:
+  extends: .docker_job
+  stage: build
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  services:
+    - name: docker:27-dind
+      alias: docker
+  script:
+    - ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+    - echo "Building ${CI_COMMIT_SHORT_SHA} for account ${ACCOUNT_ID}"
+    - docker build -t "app:${CI_COMMIT_SHORT_SHA}" ./app
+    - |
+      for region in "${PRIMARY_REGION}" "${SECONDARY_REGION}"; do
+        registry="${ACCOUNT_ID}.dkr.ecr.${region}.amazonaws.com"
+        aws ecr get-login-password --region "$region" \
+          | docker login --username AWS --password-stdin "$registry"
+        image="${registry}/${ECR_REPOSITORY}:${CI_COMMIT_SHORT_SHA}"
+        docker tag "app:${CI_COMMIT_SHORT_SHA}" "$image"
+        docker push "$image"
+        echo "pushed $image"
+      done
+    - echo "IMAGE_TAG=${CI_COMMIT_SHORT_SHA}" > build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+deploy:standby:
+  extends: .terraform_job
+  stage: standby
+  needs:
+    - job: app:build
+      artifacts: true
+  environment:
+    name: staging
+    action: prepare
+  script:
+    - echo "Deploying image ${IMAGE_TAG} to the standby color"
+    - ./scripts/bluegreen.sh deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# The production listener now points at the new color.
+deploy:switch:
+  extends: .terraform_job
+  stage: live
+  needs:
+    - job: deploy:standby
+  environment:
+    name: production
+  script:
+    - ./scripts/bluegreen.sh switch
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: false
+
+# Put the previous color back on the production listener.
+deploy:rollback:
+  extends: .terraform_job
+  stage: live
+  needs:
+    - job: deploy:standby
+  environment:
+    name: production
+    action: rollback
+  script:
+    - ./scripts/bluegreen.sh rollback
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true

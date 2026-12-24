@@ -1,0 +1,104 @@
+# Pipeline 1 of 2: infrastructure as code.
+# validate runs on merge requests and on branches that change iac/ or scripts/.
+# plan runs on the same changes. apply is manual and only on the default branch.
+
+.iac_changes:
+  paths: &iac_changes
+    - iac/**/*
+    - scripts/**/*
+    - ci/iac-ci.yml
+
+iac:validate:
+  extends: .terraform_job
+  stage: validate
+  script:
+    - terraform -chdir="$TF_DIR" fmt -check -recursive
+    - terraform -chdir="$TF_DIR" init -backend=false -input=false
+    - terraform -chdir="$TF_DIR" validate
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *iac_changes
+    - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+      changes: *iac_changes
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+iac:plan:
+  extends: .terraform_job
+  stage: plan
+  variables:
+    TF_STATE_KEY: "bluegreen/terraform.tfstate"
+  script:
+    - terraform -chdir="$TF_DIR" init -input=false -reconfigure
+        -backend-config="bucket=${TF_STATE_BUCKET}"
+        -backend-config="key=${TF_STATE_KEY}"
+        -backend-config="region=${TF_STATE_REGION}"
+        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
+    - terraform -chdir="$TF_DIR" plan -lock-timeout=120s -input=false -out=plan.tfplan
+  artifacts:
+    name: "tfplan-$CI_PIPELINE_IID"
+    paths:
+      - iac/plan.tfplan
+    expire_in: 7 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *iac_changes
+    - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+      changes: *iac_changes
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Creates or updates both regions, both ALBs, both listeners, both target
+# groups, the Aurora global database and CloudFront. Manual gate keeps a human
+# in control of production infrastructure changes.
+iac:apply:
+  extends: .terraform_job
+  stage: infra
+  environment:
+    name: infrastructure
+  variables:
+    TF_STATE_KEY: "bluegreen/terraform.tfstate"
+  script:
+    - terraform -chdir="$TF_DIR" init -input=false -reconfigure
+        -backend-config="bucket=${TF_STATE_BUCKET}"
+        -backend-config="key=${TF_STATE_KEY}"
+        -backend-config="region=${TF_STATE_REGION}"
+        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
+    - |
+      # Keep the maintenance switch and the database writer name as they are:
+      # a normal apply must not turn the maintenance page on or off, and must
+      # not move the db.<domain> record back after a failover.
+      MODE=$(terraform -chdir="$TF_DIR" output -raw maintenance_mode 2>/dev/null || echo false)
+      PAGE=$(terraform -chdir="$TF_DIR" output -raw maintenance_image_tag 2>/dev/null || echo maintenance)
+      DB=$(terraform -chdir="$TF_DIR" output -raw db_writer_endpoint 2>/dev/null || echo "")
+      terraform -chdir="$TF_DIR" apply -auto-approve -lock-timeout=120s -input=false \
+        -var "maintenance_mode=$MODE" -var "maintenance_image_tag=$PAGE" \
+        -var "db_writer_endpoint_override=$DB"
+    - terraform -chdir="$TF_DIR" output -json > iac-outputs.json
+  artifacts:
+    paths:
+      - iac-outputs.json
+    expire_in: 30 days
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+
+# After a failure of the primary region, promote the secondary Aurora cluster
+# and move the db.<domain> record to the new writer. Manual, default branch.
+db:failover:
+  extends: .terraform_job
+  stage: infra
+  environment:
+    name: database-failover
+  variables:
+    TF_STATE_KEY: "bluegreen/terraform.tfstate"
+  script:
+    - terraform -chdir="$TF_DIR" init -input=false -reconfigure
+        -backend-config="bucket=${TF_STATE_BUCKET}"
+        -backend-config="key=${TF_STATE_KEY}"
+        -backend-config="region=${TF_STATE_REGION}"
+        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
+    - sh scripts/db-failover.sh promote
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
