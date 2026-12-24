@@ -67,11 +67,44 @@ variable "nat_gateway_count" {
 }
 
 # ---------------------------------------------------------------------------
-# ECS sizing
+# Compute platform
+# ---------------------------------------------------------------------------
+
+variable "compute_platform" {
+  description = "Where the containers run in both regions: ecs (ECS on Fargate) or eks (EKS Auto Mode). It has no default on purpose. In CI, scripts/choose-platform.sh sets it."
+  type        = string
+
+  validation {
+    condition     = contains(["ecs", "eks"], var.compute_platform)
+    error_message = "compute_platform must be ecs or eks."
+  }
+}
+
+variable "eks_kubernetes_version" {
+  description = "Kubernetes version of the EKS clusters. Raise it one minor version at a time."
+  type        = string
+  default     = "1.36"
+}
+
+variable "eks_public_access_cidrs" {
+  description = "Networks that may reach the Kubernetes API. The GitLab runners need it. IAM still checks every request."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "eks_admin_role_arns" {
+  description = "IAM roles that get full access to the EKS clusters, for example your administrators. Do not list the role that runs iac:apply. It has access already."
+  type        = list(string)
+  default     = []
+}
+
+# ---------------------------------------------------------------------------
+# Container sizing. The names start with ecs_, but the values are used for the
+# pods on EKS too.
 # ---------------------------------------------------------------------------
 
 variable "ecs_min_tasks" {
-  description = "Minimum ECS tasks per region. The requirement is 4 or more."
+  description = "Minimum tasks (ECS) or pods (EKS) per color and region. The requirement is 4 or more."
   type        = number
   default     = 4
 
@@ -82,7 +115,7 @@ variable "ecs_min_tasks" {
 }
 
 variable "ecs_max_tasks" {
-  description = "Maximum ECS tasks per region when the service scales out."
+  description = "Maximum tasks (ECS) or pods (EKS) per color and region when the service scales out."
   type        = number
   default     = 12
 
@@ -93,13 +126,13 @@ variable "ecs_max_tasks" {
 }
 
 variable "ecs_task_cpu" {
-  description = "Fargate CPU units per task (1024 = 1 vCPU)."
+  description = "CPU units per task or pod (1024 = 1 vCPU)."
   type        = number
   default     = 512
 }
 
 variable "ecs_task_memory" {
-  description = "Fargate memory in MiB per task."
+  description = "Memory in MiB per task or pod."
   type        = number
   default     = 1024
 }
@@ -117,47 +150,10 @@ variable "ecs_cpu_target_utilization" {
 }
 
 # ---------------------------------------------------------------------------
-# Blue-green
+# Listeners and maintenance page
+# The live color, the image tags and the maintenance switch are not Terraform
+# variables. The scripts in scripts/ own them, so an apply never changes them.
 # ---------------------------------------------------------------------------
-
-variable "live_color" {
-  description = "Target group that the production listener sends traffic to. The other color is the standby."
-  type        = string
-  default     = "blue"
-
-  validation {
-    condition     = contains(["blue", "green"], var.live_color)
-    error_message = "live_color must be blue or green."
-  }
-}
-
-variable "image_tag_blue" {
-  description = "Container image tag deployed to the blue service."
-  type        = string
-  default     = "bootstrap"
-}
-
-variable "image_tag_green" {
-  description = "Container image tag deployed to the green service."
-  type        = string
-  default     = "bootstrap"
-}
-
-# ---------------------------------------------------------------------------
-# Maintenance page
-# ---------------------------------------------------------------------------
-
-variable "maintenance_mode" {
-  description = "When true the production listener sends traffic to the static maintenance page instead of the live color."
-  type        = bool
-  default     = false
-}
-
-variable "maintenance_image_tag" {
-  description = "Image tag of the maintenance page in the ECR repository."
-  type        = string
-  default     = "maintenance"
-}
 
 variable "maintenance_port" {
   description = "Container port of the static maintenance page."
@@ -181,6 +177,12 @@ variable "prod_listener_port" {
   description = "ALB port of the production listener (live target group)."
   type        = number
   default     = 443
+}
+
+variable "alb_allowed_cidrs" {
+  description = "Extra networks that may reach both ALB listeners directly, for example an office or a self-hosted runner. CloudFront, Route 53 health checks and the CI runner of a running job do not need an entry."
+  type        = list(string)
+  default     = []
 }
 
 # ---------------------------------------------------------------------------
@@ -216,16 +218,16 @@ variable "db_instance_count" {
   }
 }
 
-variable "db_writer_endpoint_override" {
-  description = "Writer host name that the db.<domain> record points at. Set by scripts/db-failover.sh after a promotion. Leave empty for normal use."
-  type        = string
-  default     = ""
+variable "db_master_password_version" {
+  description = "Raise this number to create and apply a new master password."
+  type        = number
+  default     = 1
 }
 
 variable "db_engine_version" {
-  description = "Aurora PostgreSQL engine version."
+  description = "Aurora PostgreSQL engine version. 15.10 is the long term support release of version 15."
   type        = string
-  default     = "15.4"
+  default     = "15.10"
 }
 
 variable "db_backup_retention_days" {

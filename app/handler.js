@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { createCache } = require('./cache');
+const { createDatabase } = require('./db');
 
 const ALLOWED_STATUS = new Set([200, 404, 401]);
 const ERROR_PATH = '/error';
@@ -29,6 +30,7 @@ function guardStatus(url, res) {
   }
 
   const writeHead = res.writeHead.bind(res);
+  const write = res.write.bind(res);
   const end = res.end.bind(res);
   let redirecting = false;
 
@@ -41,6 +43,10 @@ function guardStatus(url, res) {
       location: `${ERROR_PATH}?code=${statusCode}`,
       'cache-control': 'no-store',
     });
+  };
+
+  res.write = function (...args) {
+    return redirecting ? true : write(...args);
   };
 
   res.end = function (...args) {
@@ -89,31 +95,33 @@ function page({ color, version, hostname, dbHost, siteName }) {
 function createHandler(options = {}) {
   const color = options.color || process.env.COLOR || 'blue';
   const version = options.version || process.env.APP_VERSION || process.env.IMAGE_TAG || 'dev';
-  const dbHost = options.dbHost || process.env.DB_HOST || 'not-configured';
   const siteName = options.siteName || process.env.SITE_NAME || 'Node.js on AWS ECS';
   const hostname = options.hostname || os.hostname();
   const region = process.env.AWS_REGION || null;
   const cacheTtl = Number(options.cacheTtl || process.env.CACHE_TTL_SECONDS || 30);
   const cache = options.cache || createCache();
+  const db = options.db || createDatabase();
+  const dbHost = db.host || 'not-configured';
 
   async function route(req, res) {
     const url = (req.url || '/').split('?')[0];
     guardStatus(url, res);
 
     if (url === '/health') {
-      res.writeHead(200, { 'content-type': 'application/json' });
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify({ status: 'ok', color, version }));
       return;
     }
 
-    // Cached read: the slow part (in a real site a PostgreSQL query) runs only
-    // on a cache miss. The X-Cache header shows HIT, MISS or BYPASS.
+    // Cached read: the PostgreSQL query runs only on a cache miss. The X-Cache
+    // header shows HIT, MISS or BYPASS. A database error becomes a 500, so the
+    // user gets the error page.
     if (url === '/api/info') {
       const result = await cache.getOrSet(`info:${color}:${version}`, cacheTtl, async () => ({
         color,
         version,
         region,
-        database: dbHost,
+        database: await db.info(),
       }));
 
       res.writeHead(200, {
@@ -138,12 +146,14 @@ function createHandler(options = {}) {
     }
 
     if (url === '/' || url === '/index.html') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      // The page shows the live color, so CloudFront must not keep it after a
+      // switch or while the maintenance page is on.
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
       res.end(page({ color, version, hostname, dbHost, siteName }));
       return;
     }
 
-    res.writeHead(404, { 'content-type': 'application/json' });
+    res.writeHead(404, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify({ error: 'not found' }));
   }
 

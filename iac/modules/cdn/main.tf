@@ -11,6 +11,10 @@ data "aws_cloudfront_cache_policy" "optimized" {
   name = "Managed-CachingOptimized"
 }
 
+data "aws_cloudfront_cache_policy" "disabled" {
+  name = "Managed-CachingDisabled"
+}
+
 data "aws_cloudfront_origin_request_policy" "all_viewer" {
   name = "Managed-AllViewer"
 }
@@ -60,6 +64,14 @@ resource "aws_wafv2_web_acl" "this" {
   tags = { Name = "${var.name}-cloudfront-waf" }
 }
 
+resource "aws_cloudfront_origin_access_control" "error_page" {
+  name                              = "${var.name}-error-page"
+  description                       = "CloudFront access to the S3 error page"
+  origin_access_control_origin_type = "s3"
+  signing_behavior                  = "always"
+  signing_protocol                  = "sigv4"
+}
+
 resource "aws_cloudfront_distribution" "this" {
   enabled             = true
   is_ipv6_enabled     = true
@@ -95,6 +107,26 @@ resource "aws_cloudfront_distribution" "this" {
     }
   }
 
+  # DNS name that fails over by itself. Used for the paths that accept writes.
+  origin {
+    origin_id   = "active"
+    domain_name = var.active_origin_domain
+
+    custom_origin_config {
+      http_port              = 80
+      https_port             = 443
+      origin_protocol_policy = "https-only"
+      origin_ssl_protocols   = ["TLSv1.2"]
+    }
+  }
+
+  # The error page is in S3, so it works when no region can answer.
+  origin {
+    origin_id                = "error-page"
+    domain_name              = var.error_page_domain
+    origin_access_control_id = aws_cloudfront_origin_access_control.error_page.id
+  }
+
   # If the primary region fails, CloudFront sends the request to region 2.
   origin_group {
     origin_id = "regional-failover"
@@ -115,7 +147,7 @@ resource "aws_cloudfront_distribution" "this" {
   default_cache_behavior {
     target_origin_id       = "regional-failover"
     viewer_protocol_policy = "redirect-to-https"
-    allowed_methods        = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
+    allowed_methods        = ["GET", "HEAD", "OPTIONS"] # the limit of an origin group
     cached_methods         = ["GET", "HEAD", "OPTIONS"]
     compress               = true
 
@@ -123,15 +155,40 @@ resource "aws_cloudfront_distribution" "this" {
     origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer.id
   }
 
+  # The API accepts every method and is never cached at the edge.
+  ordered_cache_behavior {
+    path_pattern           = "/api/*"
+    target_origin_id       = "active"
+    viewer_protocol_policy = "redirect-to-https"
+    allowed_methods        = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
+    cached_methods         = ["GET", "HEAD"]
+    compress               = true
+
+    cache_policy_id          = data.aws_cloudfront_cache_policy.disabled.id
+    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer.id
+  }
+
+  ordered_cache_behavior {
+    path_pattern           = var.error_page_path
+    target_origin_id       = "error-page"
+    viewer_protocol_policy = "redirect-to-https"
+    allowed_methods        = ["GET", "HEAD"]
+    cached_methods         = ["GET", "HEAD"]
+    compress               = true
+
+    cache_policy_id = data.aws_cloudfront_cache_policy.optimized.id
+  }
+
   # A status that the app does not send (for example a WAF block or an origin
-  # failure) still shows the custom error page from the app.
+  # failure) still shows the custom error page. 404 stays as it is, and
+  # CloudFront has no error response for 401.
   dynamic "custom_error_response" {
-    for_each = [403, 500, 502, 503, 504]
+    for_each = [400, 403, 405, 414, 416, 500, 501, 502, 503, 504]
 
     content {
       error_code            = custom_error_response.value
       response_code         = custom_error_response.value
-      response_page_path    = "/error"
+      response_page_path    = var.error_page_path
       error_caching_min_ttl = 0
     }
   }

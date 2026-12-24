@@ -1,119 +1,118 @@
 #!/bin/sh
-# Maintenance mode switch. The switch is at the ALB level: the production
-# listener of each region forwards either to the live color target group or to
-# the maintenance target group that serves the static page.
+# Maintenance page. The switch is at the ALB level: a rule of the production
+# listener sends every request to the maintenance target group. While the mode
+# is off, the rule matches only the name maintenance-preview.<domain>.
+# Blue, green and the live color do not change.
 #
 # Actions:
-#   toggle  flip the current mode (this is the default)
-#   on      show the maintenance page
-#   off     show the live website again
+#   toggle    flip the current mode (this is the default)
+#   on        show the maintenance page
+#   off       show the live website again
+#   publish   start IMAGE_TAG of the page on the maintenance workload
+#   status    show the mode of each region
 #
-# Required environment (set by GitLab CI):
-#   TF_STATE_BUCKET, TF_STATE_REGION, TF_STATE_LOCK_TABLE
-#   MAINTENANCE_IMAGE_TAG (optional, new image of the page)
+# Environment: IMAGE_TAG (publish only), and the values in lib.sh.
 set -eu
 
-TF_DIR="${TF_DIR:-iac}"
-MAINTENANCE_IMAGE_TAG="${MAINTENANCE_IMAGE_TAG:-}"
-HEALTH_PATH="${HEALTH_PATH:-/health}"
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-
-log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
-
-tf() { terraform -chdir="$TF_DIR" "$@"; }
-
-tf_init() {
-  log "terraform init"
-  tf init -input=false -reconfigure \
-    -backend-config="bucket=${TF_STATE_BUCKET}" \
-    -backend-config="key=${TF_STATE_KEY:-bluegreen/terraform.tfstate}" \
-    -backend-config="region=${TF_STATE_REGION}" \
-    -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
-}
-
-out() { tf output -raw "$1"; }
-out_json() { tf output -json "$1"; }
-
-wait_services() {
-  for key in primary secondary; do
-    region=$(out_json regions | jq -r ".$key")
-    cluster=$(out_json ecs_clusters | jq -r ".$key")
-    service=$(out_json maintenance_services | jq -r ".$key")
-    log "wait for stable: $region $cluster/$service"
-    aws ecs wait services-stable \
-      --region "$region" --cluster "$cluster" --services "$service"
-  done
-}
-
-check_prod_listener() {
-  # check_prod_listener on|off
-  marker="scheduled maintenance"
-  if [ "$1" = "off" ]; then marker="Node.js on AWS ECS"; fi
-
-  for key in primary secondary; do
-    url=$(out_json prod_listener_urls | jq -r ".$key")/
-    log "check $key: $url"
-    i=1
-    ok=0
-    while [ "$i" -le 30 ]; do
-      body=$(curl -fsS --max-time 10 "$url" 2>/dev/null || true)
-      if echo "$body" | grep -qi "$marker"; then
-        ok=1
-        break
-      fi
-      i=$((i + 1))
-      sleep 10
-    done
-    if [ "$ok" -ne 1 ]; then
-      log "FAILED: $url does not show '$marker'"
-      return 1
-    fi
-    log "OK: $key shows '$marker'"
-  done
-}
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=scripts/lib.sh
+. "$SCRIPT_DIR/lib.sh"
 
 ACTION="${1:-toggle}"
+PAGE_TEXT="scheduled maintenance"
 
-tf_init
+find_rule() {
+  RULE=$(elb describe-rules --listener-arn "$PROD_LISTENER" \
+    --query "Rules[?Actions[0].TargetGroupArn=='$MAINT_TG'].RuleArn | [0]")
+  need "$RULE" "maintenance rule"
+}
 
-LIVE=$(out live_color)
-BLUE_TAG=$(out_json image_tags | jq -r .blue)
-GREEN_TAG=$(out_json image_tags | jq -r .green)
-CURRENT=$(out maintenance_mode)
-DB_WRITER_ENDPOINT=$(out db_writer_endpoint)
-if [ -z "$MAINTENANCE_IMAGE_TAG" ]; then
-  MAINTENANCE_IMAGE_TAG=$(out maintenance_image_tag)
-fi
+current_mode() {
+  field=$(elb describe-rules --rule-arns "$RULE" --query 'Rules[0].Conditions[0].Field')
+  if [ "$field" = "path-pattern" ]; then echo on; else echo off; fi
+}
+
+set_mode() {
+  if [ "$1" = "on" ]; then
+    condition='[{"Field":"path-pattern","PathPatternConfig":{"Values":["/*"]}}]'
+  else
+    condition="[{\"Field\":\"host-header\",\"HostHeaderConfig\":{\"Values\":[\"$PREVIEW_HOST\"]}}]"
+  fi
+  elb modify-rule --rule-arn "$RULE" --conditions "$condition" >/dev/null
+}
+
+check_mode() {
+  if [ "$1" = "on" ]; then
+    wait_for "$PAGE_TEXT" "$DOMAIN_NAME" "$PROD_PORT" /
+  else
+    wait_for '"status":"ok"' "$DOMAIN_NAME" "$PROD_PORT" /health
+  fi
+}
 
 case "$ACTION" in
-  toggle)
-    if [ "$CURRENT" = "true" ]; then TARGET=false; else TARGET=true; fi
-    ;;
-  on) TARGET=true ;;
-  off) TARGET=false ;;
-  *)
-    echo "unknown action: $ACTION (use toggle, on or off)" >&2
-    exit 1
-    ;;
+  toggle | on | off | publish | status) ;;
+  *) die "unknown action: $ACTION (use toggle, on, off, publish or status)" ;;
 esac
 
-log "state: maintenance_mode=$CURRENT -> $TARGET, live_color=$LIVE, page=$MAINTENANCE_IMAGE_TAG"
-
-log "terraform apply maintenance_mode=$TARGET"
-tf apply -auto-approve -input=false \
-  -var "maintenance_mode=$TARGET" \
-  -var "maintenance_image_tag=$MAINTENANCE_IMAGE_TAG" \
-  -var "live_color=$LIVE" \
-  -var "image_tag_blue=$BLUE_TAG" \
-  -var "image_tag_green=$GREEN_TAG" \
-  -var "db_writer_endpoint_override=$DB_WRITER_ENDPOINT"
-
-wait_services
-
-if [ "$TARGET" = "true" ]; then
-  check_prod_listener on
-  log "maintenance mode is ON. Run this pipeline again to go back to the live website."
-else
-  check_prod_listener off
-  log "maintenance mode is OFF. The production listener serves the live color."
+if [ "$ACTION" = "publish" ]; then
+  [ -n "${IMAGE_TAG:-}" ] || die "IMAGE_TAG is required"
+  for key in $REGION_KEYS; do
+    use_region "$key"
+    roll_out maintenance "$NAME_PREFIX-maintenance" "$IMAGE_TAG"
+  done
+  log "the maintenance page $IMAGE_TAG is ready. The mode did not change."
+  exit 0
 fi
+
+# One region with the page on counts as on, so a toggle after a partial error
+# brings every region back to the website.
+CURRENT=off
+for key in $REGION_KEYS; do
+  use_region "$key"
+  find_rule
+  mode=$(current_mode)
+  log "$REGION: maintenance mode is $mode"
+  [ "$mode" = "off" ] || CURRENT=on
+done
+[ "$ACTION" != "status" ] || exit 0
+
+case "$ACTION" in
+  toggle) if [ "$CURRENT" = "on" ]; then TARGET=off; else TARGET=on; fi ;;
+  *) TARGET="$ACTION" ;;
+esac
+
+[ -n "$DOMAIN_NAME" ] || die "DOMAIN_NAME (or TF_VAR_domain_name) is required"
+PREVIEW_HOST="maintenance-preview.$DOMAIN_NAME"
+open_access
+
+if [ "$TARGET" = "on" ]; then
+  # Users must not get a 503, so test the page before the switch.
+  for key in $REGION_KEYS; do
+    use_region "$key"
+    find_rule
+    [ "$(current_mode)" = "off" ] || continue
+    wait_for "$PAGE_TEXT" "$PREVIEW_HOST" "$PROD_PORT" / \
+      || die "the maintenance page does not answer in $REGION. Run the maintenance-publish pipeline first. Nothing was changed."
+  done
+fi
+
+changed=""
+for key in $REGION_KEYS; do
+  use_region "$key"
+  find_rule
+  [ "$(current_mode)" != "$TARGET" ] || continue
+  log "$REGION: maintenance mode $TARGET"
+  changed="$changed $key"
+  set_mode "$TARGET"
+  if ! check_mode "$TARGET"; then
+    if [ "$TARGET" = "on" ]; then back=off; else back=on; fi
+    for undo in $changed; do
+      use_region "$undo"
+      find_rule
+      set_mode "$back"
+    done
+    die "the check failed. Maintenance mode is $back again."
+  fi
+done
+
+log "maintenance mode is $TARGET"

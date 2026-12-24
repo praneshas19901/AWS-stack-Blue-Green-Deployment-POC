@@ -1,104 +1,110 @@
-# Pipeline 1 of 2: infrastructure as code.
-# validate runs on merge requests and on branches that change iac/ or scripts/.
-# plan runs on the same changes. apply is manual and only on the default branch.
-
-.iac_changes:
-  paths: &iac_changes
-    - iac/**/*
-    - scripts/**/*
-    - ci/iac-ci.yml
+# Pipeline 1 of 3: infrastructure as code.
+#   iac:validate  format and validate. No AWS access needed
+#   iac:plan      reads the ECS or EKS switch (COMPUTE_PLATFORM), then plans with the remote state, saved for iac:apply
+#   iac:apply     manual, main branch only. Applies exactly the saved plan
+#
+# The live color, the images and the maintenance switch are not in Terraform.
+# An apply never changes them.
 
 iac:validate:
-  extends: .terraform_job
   stage: validate
+  image:
+    name: hashicorp/terraform:1.12.2
+    entrypoint: [""]
   script:
-    - terraform -chdir="$TF_DIR" fmt -check -recursive
+    - terraform -chdir="$TF_DIR" fmt -check -diff -recursive
     - terraform -chdir="$TF_DIR" init -backend=false -input=false
     - terraform -chdir="$TF_DIR" validate
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: *iac_changes
-    - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
-      changes: *iac_changes
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $PIPELINE == "iac"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_PIPELINE_SOURCE == "push"
+      changes: &iac_changes
+        - iac/**/*
+        - app/error.html
+        - maintenance/index.html
+        - ci/iac-ci.yml
+        - ci/templates.yml
+        - scripts/choose-platform.sh
 
 iac:plan:
   extends: .terraform_job
   stage: plan
-  variables:
-    TF_STATE_KEY: "bluegreen/terraform.tfstate"
   script:
-    - terraform -chdir="$TF_DIR" init -input=false -reconfigure
-        -backend-config="bucket=${TF_STATE_BUCKET}"
-        -backend-config="key=${TF_STATE_KEY}"
-        -backend-config="region=${TF_STATE_REGION}"
-        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
-    - terraform -chdir="$TF_DIR" plan -lock-timeout=120s -input=false -out=plan.tfplan
+    # Stops here if nobody has chosen ECS or EKS yet, or if the choice would
+    # replace a running platform without a confirmation.
+    - TF_VAR_compute_platform=$(sh scripts/choose-platform.sh)
+    - export TF_VAR_compute_platform
+    - echo "$TF_VAR_compute_platform" > iac/platform.txt
+    # A plan without a lock is enough on a branch. Nobody applies it.
+    - LOCK="-lock-timeout=120s"
+    - if [ "$CI_COMMIT_BRANCH" != "$CI_DEFAULT_BRANCH" ]; then LOCK="-lock=false"; fi
+    - terraform -chdir="$TF_DIR" plan "$LOCK" -input=false -out=plan.tfplan
   artifacts:
     name: "tfplan-$CI_PIPELINE_IID"
+    access: developer
     paths:
       - iac/plan.tfplan
+      - iac/platform.txt
     expire_in: 7 days
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $PIPELINE == "iac"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: *iac_changes
-    - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+    # On a merge request only when a read-only role is set.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $AWS_PLAN_ROLE_ARN
       changes: *iac_changes
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
-# Creates or updates both regions, both ALBs, both listeners, both target
-# groups, the Aurora global database and CloudFront. Manual gate keeps a human
-# in control of production infrastructure changes.
+# The manual gate keeps a human in control. In a pipeline with app changes the
+# build waits for it, so the app never goes out before its infrastructure.
 iac:apply:
   extends: .terraform_job
   stage: infra
+  timeout: 2h
+  needs:
+    - job: iac:plan
+      artifacts: true
+  resource_group: infrastructure
   environment:
     name: infrastructure
-  variables:
-    TF_STATE_KEY: "bluegreen/terraform.tfstate"
   script:
-    - terraform -chdir="$TF_DIR" init -input=false -reconfigure
-        -backend-config="bucket=${TF_STATE_BUCKET}"
-        -backend-config="key=${TF_STATE_KEY}"
-        -backend-config="region=${TF_STATE_REGION}"
-        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
+    # From EKS to ECS: take the pods out of the ALB before the cluster goes.
+    # Otherwise the addresses of deleted pods stay in the target groups.
     - |
-      # Keep the maintenance switch and the database writer name as they are:
-      # a normal apply must not turn the maintenance page on or off, and must
-      # not move the db.<domain> record back after a failover.
-      MODE=$(terraform -chdir="$TF_DIR" output -raw maintenance_mode 2>/dev/null || echo false)
-      PAGE=$(terraform -chdir="$TF_DIR" output -raw maintenance_image_tag 2>/dev/null || echo maintenance)
-      DB=$(terraform -chdir="$TF_DIR" output -raw db_writer_endpoint 2>/dev/null || echo "")
-      terraform -chdir="$TF_DIR" apply -auto-approve -lock-timeout=120s -input=false \
-        -var "maintenance_mode=$MODE" -var "maintenance_image_tag=$PAGE" \
-        -var "db_writer_endpoint_override=$DB"
+      if [ "$(cat iac/platform.txt)" = "ecs" ] && [ "$(sh scripts/choose-platform.sh current)" = "eks" ]; then
+        sh scripts/bluegreen.sh detach
+      fi
+    - terraform -chdir="$TF_DIR" apply -lock-timeout=120s -input=false plan.tfplan
     - terraform -chdir="$TF_DIR" output -json > iac-outputs.json
   artifacts:
+    access: developer
     paths:
       - iac-outputs.json
     expire_in: 30 days
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $PIPELINE == "iac"
       when: manual
-      allow_failure: true
+      allow_failure: false
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *iac_changes
+      when: manual
+      allow_failure: false
 
-# After a failure of the primary region, promote the secondary Aurora cluster
-# and move the db.<domain> record to the new writer. Manual, default branch.
+# Moves the Aurora writer to the other region. Start a pipeline with
+# PIPELINE=db-switchover (planned) or PIPELINE=db-promote (region failure).
 db:failover:
-  extends: .terraform_job
-  stage: infra
+  extends: .aws_job
+  stage: database
+  resource_group: database
   environment:
-    name: database-failover
+    name: database
+    action: access
   variables:
-    TF_STATE_KEY: "bluegreen/terraform.tfstate"
+    # Region 1 may be down, so get the AWS credentials from region 2.
+    AWS_DEFAULT_REGION: $SECONDARY_REGION
   script:
-    - terraform -chdir="$TF_DIR" init -input=false -reconfigure
-        -backend-config="bucket=${TF_STATE_BUCKET}"
-        -backend-config="key=${TF_STATE_KEY}"
-        -backend-config="region=${TF_STATE_REGION}"
-        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
-    - sh scripts/db-failover.sh promote
+    - sh scripts/db-failover.sh status
+    - sh scripts/db-failover.sh "${PIPELINE#db-}"
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $PIPELINE == "db-switchover" || $PIPELINE == "db-promote"
       when: manual
-      allow_failure: true
+      allow_failure: false

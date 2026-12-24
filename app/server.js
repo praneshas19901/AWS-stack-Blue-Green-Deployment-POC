@@ -1,9 +1,9 @@
 'use strict';
 
-// Small Node.js website. No runtime dependencies, so the image builds fast.
 const http = require('http');
 const { createHandler } = require('./handler');
 const { createCache } = require('./cache');
+const { createDatabase } = require('./db');
 
 const PORT = Number(process.env.PORT || 3000);
 
@@ -12,15 +12,28 @@ const PORT = Number(process.env.PORT || 3000);
 const cache = createCache();
 cache.connect();
 
-const server = http.createServer(createHandler({ cache }));
+// The database connects on the first query.
+const db = createDatabase();
+
+const server = http.createServer(createHandler({ cache, db }));
+
+// Longer than the 60 second idle timeout of the ALB. If Node closes an idle
+// connection first, the ALB can send a request into it and return a 502.
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`listening on ${PORT} as color=${process.env.COLOR || 'blue'} version=${process.env.IMAGE_TAG || 'dev'}`);
+  console.log(`listening on ${PORT} as color=${process.env.COLOR || 'blue'} version=${process.env.APP_VERSION || 'dev'}`);
   if (cache.enabled) {
     console.log(`cache ${process.env.REDIS_TLS === 'true' ? 'tls' : 'tcp'}://${cache.host}:${cache.port}`);
   }
 });
 
-const shutdown = () => server.close(() => process.exit(0));
+const shutdown = () => {
+  server.close(async () => {
+    await db.close().catch(() => {});
+    process.exit(0);
+  });
+};
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

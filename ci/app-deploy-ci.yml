@@ -1,85 +1,99 @@
-# Pipeline 2 of 2: build and deploy from the main (default) branch only.
+# Pipeline 2 of 3: build and deploy from the main (default) branch only.
 #
-#   1. app:build        build the image and push it to both regional ECR repos
-#   2. deploy:standby   deploy the image to the standby color (green or blue)
-#                       and test it through the ALB test listener
-#   3. deploy:switch    manual. Move the production listener to that color
-#   4. deploy:rollback  manual. Move the production listener back
+#   1. app:test         syntax check and unit tests (also on merge requests)
+#   2. app:build        build the image and push it to both regional ECR repos
+#   3. deploy:standby   start the image on the standby color of each region and
+#                       test it through the ALB test listener
+#   4. deploy:switch    manual. Move the production listener to that image
+#   5. deploy:rollback  manual. Go back to the release before the last switch
 #
 # Only one color receives production traffic. The other color always stays
-# warm, so a switch or a rollback takes seconds and needs no new tasks.
+# warm, so a switch takes seconds and needs no new tasks.
+
+app:test:
+  stage: validate
+  image: public.ecr.aws/docker/library/node:24-alpine
+  script:
+    - cd app
+    - npm ci
+    - npm run check
+    - npm test
+  rules:
+    - if: $PIPELINE == "app"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_PIPELINE_SOURCE == "push"
+      changes: &app_changes
+        - app/**/*
+        - k8s/web.yaml
+        - k8s/service.yaml
+        - ci/app-deploy-ci.yml
 
 app:build:
   extends: .docker_job
   stage: build
-  variables:
-    DOCKER_TLS_CERTDIR: "/certs"
-  services:
-    - name: docker:27-dind
-      alias: docker
   script:
-    - ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-    - echo "Building ${CI_COMMIT_SHORT_SHA} for account ${ACCOUNT_ID}"
-    - docker build -t "app:${CI_COMMIT_SHORT_SHA}" ./app
-    - |
-      for region in "${PRIMARY_REGION}" "${SECONDARY_REGION}"; do
-        registry="${ACCOUNT_ID}.dkr.ecr.${region}.amazonaws.com"
-        aws ecr get-login-password --region "$region" \
-          | docker login --username AWS --password-stdin "$registry"
-        image="${registry}/${ECR_REPOSITORY}:${CI_COMMIT_SHORT_SHA}"
-        docker tag "app:${CI_COMMIT_SHORT_SHA}" "$image"
-        docker push "$image"
-        echo "pushed $image"
-      done
-    - echo "IMAGE_TAG=${CI_COMMIT_SHORT_SHA}" > build.env
-  artifacts:
-    reports:
-      dotenv: build.env
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - !reference [.build_and_push, script]
+    - build_and_push app "$NAME_PREFIX" "$CI_COMMIT_SHORT_SHA"
+  rules: &app_main
+    - if: $PIPELINE == "app"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *app_changes
 
 deploy:standby:
-  extends: .terraform_job
+  extends: .aws_job
   stage: standby
   needs:
     - job: app:build
-      artifacts: true
+  resource_group: release
   environment:
     name: staging
-    action: prepare
+  variables:
+    IMAGE_TAG: $CI_COMMIT_SHORT_SHA
   script:
-    - echo "Deploying image ${IMAGE_TAG} to the standby color"
-    - ./scripts/bluegreen.sh deploy
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - sh scripts/bluegreen.sh deploy
+  rules: *app_main
 
-# The production listener now points at the new color.
+# The production listener now points at the image of this pipeline. The job
+# stops if a newer pipeline has replaced that image on the standby color.
 deploy:switch:
-  extends: .terraform_job
+  extends: .aws_job
   stage: live
   needs:
     - job: deploy:standby
+  resource_group: release
   environment:
     name: production
+  variables:
+    IMAGE_TAG: $CI_COMMIT_SHORT_SHA
   script:
-    - ./scripts/bluegreen.sh switch
+    - sh scripts/bluegreen.sh switch
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $PIPELINE == "app"
+      when: manual
+      allow_failure: false
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *app_changes
       when: manual
       allow_failure: false
 
-# Put the previous color back on the production listener.
+# Does not need the other jobs, so it also works while a deployment fails.
+# PIPELINE=rollback starts it without a new build.
 deploy:rollback:
-  extends: .terraform_job
+  extends: .aws_job
   stage: live
-  needs:
-    - job: deploy:standby
+  needs: []
+  resource_group: release
   environment:
     name: production
-    action: rollback
+    action: access
   script:
-    - ./scripts/bluegreen.sh rollback
+    - sh scripts/bluegreen.sh rollback
+    - sh scripts/bluegreen.sh status
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $PIPELINE == "rollback"
+    - if: $PIPELINE == "app"
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *app_changes
       when: manual
       allow_failure: true

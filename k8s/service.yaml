@@ -1,0 +1,26 @@
+# Connects one workload (blue, green or maintenance) to its target group.
+# Must exist before the pods, or they get no ALB readiness gate.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{WORKLOAD}}
+  namespace: {{NAMESPACE}}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{WORKLOAD}}
+  ports:
+    - port: 80
+      targetPort: {{CONTAINER_PORT}}
+---
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: {{WORKLOAD}}
+  namespace: {{NAMESPACE}}
+spec:
+  serviceRef:
+    name: {{WORKLOAD}}
+    port: 80
+  targetGroupARN: {{TARGET_GROUP_ARN}}
+  targetType: ip

@@ -1,33 +1,83 @@
 variables:
+  # Defaults. Project variables in GitLab override them.
+  PRIMARY_REGION: "eu-west-1"
+  SECONDARY_REGION: "us-west-2"
+  # Must match "${project}-${environment}" of the Terraform variables.
+  NAME_PREFIX: "webapp-prod"
+
   TF_DIR: iac
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "0"
   TF_CLI_ARGS: "-no-color"
-  HEALTH_PATH: "/health"
-  # Must match "${project}-${environment}" from the Terraform variables.
-  ECR_REPOSITORY: "webapp-prod"
+  TF_STATE_KEY: "bluegreen/terraform.tfstate"
+  # One place for the regions: the scripts and Terraform get the same values.
+  TF_VAR_primary_region: $PRIMARY_REGION
+  TF_VAR_secondary_region: $SECONDARY_REGION
+  AWS_DEFAULT_REGION: $PRIMARY_REGION
 
-# Terraform image with the tools the scripts need.
+.oidc:
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://gitlab.com
+
+# Terraform image. Needs 1.11 or later for write-only arguments.
 .terraform_job:
+  extends: .oidc
   image:
-    name: hashicorp/terraform:1.9.8
+    name: hashicorp/terraform:1.12.2
     entrypoint: [""]
-  id_tokens:
-    GITLAB_OIDC_TOKEN:
-      aud: https://gitlab.com
-  before_script:
-    - apk add --no-cache aws-cli jq curl bash >/dev/null
-    - . ./scripts/assume-role.sh
-    - terraform -chdir="$TF_DIR" version
-
-# Docker image for the build job.
-.docker_job:
-  image:
-    name: docker:27
-    entrypoint: [""]
-  id_tokens:
-    GITLAB_OIDC_TOKEN:
-      aud: https://gitlab.com
   before_script:
     - apk add --no-cache aws-cli jq curl >/dev/null
     - . ./scripts/assume-role.sh
+    - terraform -chdir="$TF_DIR" init -input=false -reconfigure
+        -backend-config="bucket=${TF_STATE_BUCKET}"
+        -backend-config="key=${TF_STATE_KEY}"
+        -backend-config="region=${TF_STATE_REGION}"
+
+# Release scripts. No Terraform. On EKS they add kubectl and helm by themselves.
+.aws_job:
+  extends: .oidc
+  image: alpine:3.22
+  before_script:
+    - apk add --no-cache aws-cli jq curl >/dev/null
+    - . ./scripts/assume-role.sh
+
+# Image builds. The entrypoint of the docker image stays in place, and the
+# address of the Docker service is explicit, so every runner type works.
+.docker_job:
+  extends: .oidc
+  image: docker:27
+  services:
+    - name: docker:27-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: "tcp://docker:2376"
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "/certs/client"
+  before_script:
+    - apk add --no-cache aws-cli jq curl >/dev/null
+    - . ./scripts/assume-role.sh
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i + 1))
+        if [ "$i" -ge 30 ]; then docker info; exit 1; fi
+        sleep 1
+      done
+
+# Usage: build_and_push DIRECTORY REPOSITORY TAG
+.build_and_push:
+  script:
+    - |
+      build_and_push() {
+        account=$(aws sts get-caller-identity --query Account --output text)
+        docker build --platform linux/amd64 -t "local:$3" "$1"
+        for region in "$PRIMARY_REGION" "$SECONDARY_REGION"; do
+          registry="${account}.dkr.ecr.${region}.amazonaws.com"
+          aws ecr get-login-password --region "$region" \
+            | docker login --username AWS --password-stdin "$registry"
+          docker tag "local:$3" "$registry/$2:$3"
+          docker push "$registry/$2:$3"
+        done
+      }

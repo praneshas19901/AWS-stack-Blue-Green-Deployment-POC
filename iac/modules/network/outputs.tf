@@ -13,3 +13,7 @@ output "private_subnet_ids" {
 output "vpc_cidr_block" {
   value = aws_vpc.this.cidr_block
 }
+
+output "private_route_table_ids" {
+  value = aws_route_table.private[*].id
+}

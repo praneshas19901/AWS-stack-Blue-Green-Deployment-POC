@@ -6,23 +6,21 @@ output "port" {
   value = var.port
 }
 
-output "primary_endpoint" {
-  description = "Writer endpoint in the primary region."
-  value       = aws_rds_cluster.primary.endpoint
-}
-
 output "primary_reader_endpoint" {
   value = aws_rds_cluster.primary.reader_endpoint
 }
 
-output "secondary_endpoint" {
-  description = "Read endpoint in the secondary region."
-  value       = aws_rds_cluster.secondary.endpoint
+output "secondary_reader_endpoint" {
+  description = "The writer endpoint of a secondary cluster is inactive, so reads use this one."
+  value       = aws_rds_cluster.secondary.reader_endpoint
 }
 
 output "global_writer_endpoint" {
-  description = "Writer endpoint the applications use. Writes go to the primary region."
-  value       = aws_rds_cluster.primary.endpoint
+  description = "Writer of the global database. AWS moves it after a failover or a switchover."
+  value       = aws_rds_global_cluster.this.endpoint
+
+  # The name works only when the writer exists.
+  depends_on = [aws_rds_cluster_instance.primary]
 }
 
 output "primary_cluster_arn" {
@@ -35,8 +33,19 @@ output "secondary_cluster_arn" {
   value       = aws_rds_cluster.secondary.arn
 }
 
-output "master_user_secret_arn" {
-  value = one(aws_rds_cluster.primary.master_user_secret[*].secret_arn)
+output "master_secret_arn_primary" {
+  description = "Secret with the keys username and password in region 1."
+  value       = aws_secretsmanager_secret.master.arn
+
+  depends_on = [aws_secretsmanager_secret_version.master]
+}
+
+# A replica has the same ARN as its source, except for the region.
+output "master_secret_arn_secondary" {
+  description = "Copy of the secret in region 2."
+  value       = replace(aws_secretsmanager_secret.master.arn, "/^(arn:[^:]+:secretsmanager):[^:]+:/", "$1:${var.secondary_region}:")
+
+  depends_on = [aws_secretsmanager_secret_version.master]
 }
 
 output "security_group_id_primary" {

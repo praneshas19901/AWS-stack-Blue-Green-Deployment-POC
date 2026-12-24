@@ -1,121 +1,92 @@
 #!/bin/sh
-# Aurora global database failover.
+# Aurora global database: move the writer to the other region.
 #
-# The site can serve from the secondary region at any time. Writes need a
-# writer, so after a primary region failure you promote the secondary cluster
-# and point the db.<domain> name at the new writer.
+# The target is always the cluster that is not the writer now, so the same
+# command also moves the writer back later. The global writer endpoint follows
+# by itself. No DNS change, Terraform run or ECS restart is needed.
 #
 # Actions:
-#   status     show the global cluster and the writer of each region
-#   promote    promote the secondary region (use after a region failure)
-#   switchover  planned move of the writer to the secondary region
+#   status      show the clusters and the writer
+#   switchover  planned move, no data loss. Both regions must be healthy
+#   promote     after a region failure. Writes that did not reach the other
+#               region yet are lost
 #
-# Required environment (set by GitLab CI):
-#   TF_STATE_BUCKET, TF_STATE_REGION, TF_STATE_LOCK_TABLE
+# Environment: NAME_PREFIX, PRIMARY_REGION, SECONDARY_REGION
 set -eu
 
-TF_DIR="${TF_DIR:-iac}"
-
-log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
-
-tf() { terraform -chdir="$TF_DIR" "$@"; }
-
-tf_init() {
-  log "terraform init"
-  tf init -input=false -reconfigure \
-    -backend-config="bucket=${TF_STATE_BUCKET}" \
-    -backend-config="key=${TF_STATE_KEY:-bluegreen/terraform.tfstate}" \
-    -backend-config="region=${TF_STATE_REGION}" \
-    -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
-}
-
-out() { tf output -raw "$1"; }
-out_json() { tf output -json "$1"; }
-
+NAME_PREFIX="${NAME_PREFIX:-webapp-prod}"
+PRIMARY_REGION="${PRIMARY_REGION:-eu-west-1}"
+SECONDARY_REGION="${SECONDARY_REGION:-us-west-2}"
+WAIT_SECONDS="${WAIT_SECONDS:-1800}"
+SLEEP_SECONDS="${SLEEP_SECONDS:-15}"
+GLOBAL="$NAME_PREFIX-global"
 ACTION="${1:-status}"
+export AWS_PAGER=""
 
-tf_init
+log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
 
-GLOBAL=$(out_json database_endpoints | jq -r .global_cluster_id)
-PRIMARY_ARN=$(out_json database_endpoints | jq -r .cluster_arns.primary)
-SECONDARY_ARN=$(out_json database_endpoints | jq -r .cluster_arns.secondary)
-SECONDARY_REGION=$(out_json regions | jq -r .secondary)
-
-show_writer() {
-  aws rds describe-global-clusters \
-    --global-cluster-identifier "$GLOBAL" \
-    --query 'GlobalClusters[0].{Status:Status,Writer:WriterDBClusterArn,Failover:FailoverState.Status}' \
-    --output table
+describe() {
+  # Either region can answer. During an outage only one of them does.
+  for region in "$SECONDARY_REGION" "$PRIMARY_REGION"; do
+    if aws rds describe-global-clusters --region "$region" \
+      --global-cluster-identifier "$GLOBAL" --output json \
+      --cli-connect-timeout 10 --cli-read-timeout 20; then
+      return 0
+    fi
+  done
+  return 1
 }
+
+region_of() { echo "$1" | cut -d: -f4; }
 
 case "$ACTION" in
-  status)
-    log "global cluster $GLOBAL"
-    show_writer
-    aws rds describe-db-clusters --region "$SECONDARY_REGION" \
-      --db-cluster-identifier "$(basename "$SECONDARY_ARN")" \
-      --query 'DBClusters[0].{Status:Status,Endpoint:Endpoint,Reader:ReaderEndpoint}' \
-      --output table
-    ;;
-
-  promote|switchover)
-    [ -n "$SECONDARY_ARN" ] || { echo "secondary cluster ARN is missing" >&2; exit 1; }
-
-    if [ "$ACTION" = "promote" ]; then
-      COMMAND="failover-global-cluster"
-    else
-      COMMAND="switchover-global-cluster"
-    fi
-
-    log "$COMMAND $GLOBAL -> $SECONDARY_ARN"
-    aws rds "$COMMAND" \
-      --global-cluster-identifier "$GLOBAL" \
-      --target-db-cluster-arn "$SECONDARY_ARN"
-
-    log "wait for the global cluster to settle (up to 20 minutes)"
-    i=1
-    while [ "$i" -le 120 ]; do
-      STATE=$(aws rds describe-global-clusters \
-        --global-cluster-identifier "$GLOBAL" \
-        --query 'GlobalClusters[0].FailoverState.Status' \
-        --output text)
-      log "global cluster state: ${STATE:-none}"
-      if [ "$STATE" = "None" ] || [ -z "$STATE" ]; then
-        break
-      fi
-      i=$((i + 1))
-      sleep 10
-    done
-
-    NEW_WRITER=$(aws rds describe-db-clusters --region "$SECONDARY_REGION" \
-      --db-cluster-identifier "$(basename "$SECONDARY_ARN")" \
-      --query 'DBClusters[0].Endpoint' --output text)
-
-    [ -n "$NEW_WRITER" ] || { echo "could not read the new writer endpoint" >&2; exit 1; }
-    log "new writer: $NEW_WRITER"
-
-    # Move the db.<domain> record and keep the other switches as they are.
-    log "point db.<domain> at $NEW_WRITER"
-    LIVE=$(out live_color)
-    BLUE_TAG=$(out_json image_tags | jq -r .blue)
-    GREEN_TAG=$(out_json image_tags | jq -r .green)
-    MODE=$(out maintenance_mode)
-    PAGE=$(out maintenance_image_tag)
-
-    tf apply -auto-approve -input=false \
-      -var "db_writer_endpoint_override=$NEW_WRITER" \
-      -var "live_color=$LIVE" \
-      -var "image_tag_blue=$BLUE_TAG" \
-      -var "image_tag_green=$GREEN_TAG" \
-      -var "maintenance_mode=$MODE" \
-      -var "maintenance_image_tag=$PAGE"
-
-    log "done. Restart the ECS services to pick up the new DNS answer:"
-    log "  aws ecs update-service --cluster <cluster> --service <service> --force-new-deployment --region <region>"
-    ;;
-
-  *)
-    echo "unknown action: $ACTION (use status, promote or switchover)" >&2
-    exit 1
-    ;;
+  status | switchover | promote) ;;
+  *) die "unknown action: $ACTION (use status, switchover or promote)" ;;
 esac
+
+STATE=$(describe) || die "cannot read the global database $GLOBAL"
+WRITER=$(echo "$STATE" | jq -r '[.GlobalClusters[0].GlobalClusterMembers[]? | select(.IsWriter) | .DBClusterArn][0] // empty')
+TARGET=$(echo "$STATE" | jq -r '[.GlobalClusters[0].GlobalClusterMembers[]? | select(.IsWriter | not) | .DBClusterArn][0] // empty')
+
+if [ "$ACTION" = "status" ]; then
+  echo "$STATE" | jq -r '.GlobalClusters[0]
+    | "status:   \(.Status)", "endpoint: \(.Endpoint // "-")", "failover: \(.FailoverState.Status // "none")",
+      (.GlobalClusterMembers[]? | "\(if .IsWriter then "writer:  " else "reader:  " end) \(.DBClusterArn)")'
+  exit 0
+fi
+
+[ -n "$WRITER" ] || die "$GLOBAL has no writer"
+[ -n "$TARGET" ] || die "$GLOBAL has no second cluster to move the writer to"
+
+log "$ACTION: $WRITER -> $TARGET"
+if [ "$ACTION" = "promote" ]; then
+  # The call goes to the surviving region. Without --allow-data-loss AWS would
+  # try a switchover, and that needs the failed region.
+  aws rds failover-global-cluster --region "$(region_of "$TARGET")" \
+    --global-cluster-identifier "$GLOBAL" \
+    --target-db-cluster-identifier "$TARGET" \
+    --allow-data-loss >/dev/null
+else
+  aws rds switchover-global-cluster --region "$(region_of "$WRITER")" \
+    --global-cluster-identifier "$GLOBAL" \
+    --target-db-cluster-identifier "$TARGET" >/dev/null
+fi
+
+waited=0
+while [ "$waited" -le "$WAIT_SECONDS" ]; do
+  if STATE=$(describe); then
+    now=$(echo "$STATE" | jq -r '[.GlobalClusters[0].GlobalClusterMembers[]? | select(.IsWriter) | .DBClusterArn][0] // empty')
+    phase=$(echo "$STATE" | jq -r '.GlobalClusters[0].FailoverState.Status // "none"')
+    log "writer: ${now:-none}, operation: $phase"
+    # After a promote, AWS adds the failed region again when it is back. That
+    # can take hours, so the new writer is enough.
+    if [ "$now" = "$TARGET" ] && { [ "$phase" = "none" ] || [ "$ACTION" = "promote" ]; }; then
+      log "done. The writer is in $(region_of "$TARGET")."
+      exit 0
+    fi
+  fi
+  sleep "$SLEEP_SECONDS"
+  waited=$((waited + SLEEP_SECONDS))
+done
+die "the writer did not move in $WAIT_SECONDS seconds. Run the status action and look at the RDS events."

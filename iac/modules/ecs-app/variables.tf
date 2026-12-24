@@ -6,10 +6,6 @@ variable "cluster_name" {
   type = string
 }
 
-variable "region" {
-  type = string
-}
-
 variable "vpc_id" {
   type = string
 }
@@ -68,8 +64,14 @@ variable "cpu_target_utilization" {
   type = number
 }
 
-variable "db_host" {
-  type = string
+variable "db_writer_host" {
+  description = "Global writer endpoint. It follows a failover by itself."
+  type        = string
+}
+
+variable "db_reader_host" {
+  description = "Reader endpoint of the cluster in this region."
+  type        = string
 }
 
 variable "db_port" {
@@ -80,12 +82,9 @@ variable "db_name" {
   type = string
 }
 
-variable "db_master_username" {
-  type = string
-}
-
 variable "db_secret_arn" {
-  type = string
+  description = "Secret in this region with the JSON keys username and password."
+  type        = string
 }
 
 variable "redis_host" {
@@ -115,7 +114,7 @@ variable "maintenance_image" {
 }
 
 variable "maintenance_target_group_arn" {
-  description = "Target group the production listener uses in maintenance mode."
+  description = "Target group that the maintenance rule of the production listener uses."
   type        = string
 }
 

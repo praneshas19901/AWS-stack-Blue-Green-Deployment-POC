@@ -1,0 +1,73 @@
+# Static maintenance page. Always warm. The ALB uses it only while maintenance
+# mode is on.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{WORKLOAD}}
+  namespace: {{NAMESPACE}}
+  labels:
+    app: {{WORKLOAD}}
+spec:
+  replicas: {{MIN_PODS}}
+  revisionHistoryLimit: 5
+  progressDeadlineSeconds: 600
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: {{WORKLOAD}}
+  template:
+    metadata:
+      labels:
+        app: {{WORKLOAD}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: {{WORKLOAD}}
+      containers:
+        - name: maintenance
+          image: "{{IMAGE}}"
+          ports:
+            - containerPort: {{CONTAINER_PORT}}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: {{CONTAINER_PORT}}
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 15
+          securityContext:
+            allowPrivilegeEscalation: false
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{WORKLOAD}}
+  namespace: {{NAMESPACE}}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: {{WORKLOAD}}

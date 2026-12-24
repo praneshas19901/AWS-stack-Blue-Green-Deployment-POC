@@ -12,6 +12,8 @@ const tls = require('tls');
 const DEFAULT_TIMEOUT_MS = 1000;
 const MIN_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 30000;
+const CRLF = Buffer.from('\r\n');
+const EMPTY = Buffer.alloc(0);
 
 function encode(args) {
   let out = `*${args.length}\r\n`;
@@ -34,7 +36,9 @@ class Cache {
 
     this.enabled = Boolean(this.host);
     this.socket = null;
-    this.buffer = '';
+    // Raw bytes. Redis gives lengths in bytes, and one character can be more
+    // than one byte, so the text is decoded only when a reply is complete.
+    this.buffer = EMPTY;
     this.pending = [];
     this.reconnectTimer = null;
     this.stats = { hits: 0, misses: 0, bypass: 0, errors: 0, sets: 0 };
@@ -72,7 +76,7 @@ class Cache {
       entry.reject(new Error('cache unavailable'));
     }
     this.pending = [];
-    this.buffer = '';
+    this.buffer = EMPTY;
 
     if (this.socket) {
       this.socket.removeAllListeners();
@@ -93,14 +97,14 @@ class Cache {
   }
 
   _onData(chunk) {
-    this.buffer += chunk.toString('utf8');
+    this.buffer = Buffer.concat([this.buffer, chunk]);
 
     while (this.pending.length) {
       const reply = this._parse();
       if (!reply) {
         return;
       }
-      this.buffer = this.buffer.slice(reply.consumed);
+      this.buffer = this.buffer.subarray(reply.consumed);
       const entry = this.pending.shift();
       clearTimeout(entry.timer);
       if (reply.error) {
@@ -113,12 +117,12 @@ class Cache {
   }
 
   _parse() {
-    const end = this.buffer.indexOf('\r\n');
+    const end = this.buffer.indexOf(CRLF);
     if (end < 0) {
       return null;
     }
 
-    const line = this.buffer.slice(0, end);
+    const line = this.buffer.toString('utf8', 0, end);
     const type = line[0];
     const rest = line.slice(1);
 
@@ -140,11 +144,12 @@ class Cache {
       if (this.buffer.length < start + length + 2) {
         return null;
       }
-      return { value: this.buffer.slice(start, start + length), consumed: start + length + 2 };
+      return { value: this.buffer.toString('utf8', start, start + length), consumed: start + length + 2 };
     }
 
+    // The stream is out of step. Drop the connection and every waiting call.
     this._reset();
-    return { error: 'unexpected reply', consumed: end + 2 };
+    return null;
   }
 
   command(args) {
@@ -192,22 +197,28 @@ class Cache {
       return { value: await loader(), cache: 'BYPASS' };
     }
 
+    let available = true;
     try {
       const hit = await this.get(fullKey);
       if (hit !== null) {
         this.stats.hits += 1;
         return { value: JSON.parse(hit), cache: 'HIT' };
       }
-    } catch (err) {
+    } catch {
       this.stats.errors += 1;
+      available = false;
     }
 
     const value = await loader();
+    if (!available) {
+      this.stats.bypass += 1;
+      return { value, cache: 'BYPASS' };
+    }
     this.stats.misses += 1;
 
     try {
       await this.set(fullKey, JSON.stringify(value), ttlSeconds);
-    } catch (err) {
+    } catch {
       this.stats.errors += 1;
     }
 

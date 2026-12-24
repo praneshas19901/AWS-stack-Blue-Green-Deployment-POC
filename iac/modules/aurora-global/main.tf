@@ -2,7 +2,12 @@ terraform {
   required_providers {
     aws = {
       source                = "hashicorp/aws"
+      version               = "~> 5.100"
       configuration_aliases = [aws.primary, aws.secondary]
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.7"
     }
   }
 }
@@ -26,11 +31,11 @@ resource "aws_security_group" "primary" {
   vpc_id      = var.primary_vpc_id
 
   ingress {
-    description = "PostgreSQL from the primary VPC"
+    description = "PostgreSQL from both VPCs"
     from_port   = var.port
     to_port     = var.port
     protocol    = "tcp"
-    cidr_blocks = [var.primary_vpc_cidr]
+    cidr_blocks = [var.primary_vpc_cidr, var.secondary_vpc_cidr]
   }
 
   egress {
@@ -55,11 +60,11 @@ resource "aws_security_group" "secondary" {
   vpc_id      = var.secondary_vpc_id
 
   ingress {
-    description = "PostgreSQL from the secondary VPC"
+    description = "PostgreSQL from both VPCs"
     from_port   = var.port
     to_port     = var.port
     protocol    = "tcp"
-    cidr_blocks = [var.secondary_vpc_cidr]
+    cidr_blocks = [var.primary_vpc_cidr, var.secondary_vpc_cidr]
   }
 
   egress {
@@ -140,6 +145,66 @@ resource "aws_db_parameter_group" "secondary" {
 }
 
 # ---------------------------------------------------------------------------
+# Master password
+# RDS cannot manage the password of a cluster in a global database, so the
+# secret is made here and copied to region 2. The password goes through
+# ephemeral values and write-only arguments. It is not in the state or the plan.
+# ---------------------------------------------------------------------------
+
+ephemeral "random_password" "master" {
+  length  = 32
+  special = false
+}
+
+resource "aws_secretsmanager_secret" "master" {
+  provider = aws.primary
+
+  name_prefix = "${var.name}-db-master-"
+  description = "Aurora master user of ${var.name}"
+
+  replica {
+    region = var.secondary_region
+  }
+}
+
+resource "aws_secretsmanager_secret_version" "master" {
+  provider = aws.primary
+
+  secret_id = aws_secretsmanager_secret.master.id
+  secret_string_wo = jsonencode({
+    username = var.master_username
+    password = ephemeral.random_password.master.result
+  })
+  secret_string_wo_version = var.master_password_version
+}
+
+# Read the stored password back, so a repeated apply after an error uses the
+# same password for the cluster as the secret has.
+ephemeral "aws_secretsmanager_secret_version" "master" {
+  provider = aws.primary
+
+  secret_id = aws_secretsmanager_secret_version.master.secret_id
+}
+
+# ---------------------------------------------------------------------------
+# Encryption keys. An encrypted cross-region cluster needs a key of its region.
+# ---------------------------------------------------------------------------
+
+resource "aws_kms_key" "primary" {
+  provider = aws.primary
+
+  description         = "Aurora storage of ${local.primary_cluster_id}"
+  enable_key_rotation = true
+}
+
+resource "aws_kms_key" "secondary" {
+  provider = aws.secondary
+
+  description         = "Aurora storage of ${local.secondary_cluster_id}"
+  enable_key_rotation = true
+}
+
+# ---------------------------------------------------------------------------
 # Global cluster: one writer in the primary region, one secondary in region 2
 # ---------------------------------------------------------------------------
 
@@ -157,14 +222,15 @@ resource "aws_rds_global_cluster" "this" {
 resource "aws_rds_cluster" "primary" {
   provider = aws.primary
 
-  cluster_identifier          = local.primary_cluster_id
-  global_cluster_identifier   = aws_rds_global_cluster.this.id
-  engine                      = aws_rds_global_cluster.this.engine
-  engine_version              = aws_rds_global_cluster.this.engine_version
-  engine_mode                 = "provisioned"
-  database_name               = var.database_name
-  master_username             = var.master_username
-  manage_master_user_password = true
+  cluster_identifier         = local.primary_cluster_id
+  global_cluster_identifier  = aws_rds_global_cluster.this.id
+  engine                     = aws_rds_global_cluster.this.engine
+  engine_version             = aws_rds_global_cluster.this.engine_version
+  engine_mode                = "provisioned"
+  database_name              = var.database_name
+  master_username            = var.master_username
+  master_password_wo         = jsondecode(ephemeral.aws_secretsmanager_secret_version.master.secret_string)["password"]
+  master_password_wo_version = var.master_password_version
 
   port                   = var.port
   db_subnet_group_name   = aws_db_subnet_group.primary.name
@@ -175,6 +241,7 @@ resource "aws_rds_cluster" "primary" {
   preferred_maintenance_window = "sun:04:00-sun:05:00"
 
   storage_encrypted               = true
+  kms_key_id                      = aws_kms_key.primary.arn
   deletion_protection             = var.enable_deletion_protection
   skip_final_snapshot             = false
   final_snapshot_identifier       = "${local.primary_cluster_id}-final"
@@ -183,10 +250,10 @@ resource "aws_rds_cluster" "primary" {
 
   apply_immediately = false
 
-  depends_on = [
-    aws_db_subnet_group.primary,
-    aws_security_group.primary,
-  ]
+  lifecycle {
+    # A failover changes the role of the cluster. Terraform must not undo it.
+    ignore_changes = [global_cluster_identifier, replication_source_identifier]
+  }
 }
 
 resource "aws_rds_cluster_instance" "primary" {
@@ -204,8 +271,6 @@ resource "aws_rds_cluster_instance" "primary" {
   publicly_accessible          = false
   auto_minor_version_upgrade   = false
   performance_insights_enabled = true
-
-  depends_on = [aws_rds_cluster.primary]
 }
 
 resource "aws_rds_cluster" "secondary" {
@@ -223,14 +288,15 @@ resource "aws_rds_cluster" "secondary" {
 
   backup_retention_period = var.backup_retention_days
   storage_encrypted       = true
+  kms_key_id              = aws_kms_key.secondary.arn
   deletion_protection     = var.enable_deletion_protection
   skip_final_snapshot     = true
 
-  depends_on = [
-    aws_rds_cluster_instance.primary,
-    aws_db_subnet_group.secondary,
-    aws_security_group.secondary,
-  ]
+  lifecycle {
+    ignore_changes = [global_cluster_identifier, replication_source_identifier]
+  }
+
+  depends_on = [aws_rds_cluster_instance.primary]
 }
 
 resource "aws_rds_cluster_instance" "secondary" {
@@ -248,8 +314,6 @@ resource "aws_rds_cluster_instance" "secondary" {
   publicly_accessible          = false
   auto_minor_version_upgrade   = false
   performance_insights_enabled = true
-
-  depends_on = [aws_rds_cluster.secondary]
 }
 
 # ---------------------------------------------------------------------------
@@ -293,8 +357,7 @@ resource "aws_iam_role_policy_attachment" "restore" {
 resource "aws_backup_vault" "primary" {
   provider = aws.primary
 
-  name        = "${var.name}-primary-vault"
-  kms_key_arn = null
+  name = "${var.name}-primary-vault"
 }
 
 resource "aws_backup_vault" "secondary" {

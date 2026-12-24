@@ -12,3 +12,8 @@ variable "force_destroy" {
   type        = bool
   default     = false
 }
+
+variable "error_html_path" {
+  description = "Path of the error page on disk."
+  type        = string
+}

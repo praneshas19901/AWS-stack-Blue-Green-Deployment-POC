@@ -2,7 +2,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.60"
+      version = "~> 5.100"
     }
   }
 }
@@ -74,4 +74,16 @@ resource "aws_s3_object" "index" {
   content_type = "text/html; charset=utf-8"
 
   tags = { Name = "maintenance-page" }
+}
+
+# Error page for CloudFront. It must not depend on a running region.
+resource "aws_s3_object" "error" {
+  bucket        = aws_s3_bucket.this.id
+  key           = "_static/error.html"
+  source        = var.error_html_path
+  etag          = filemd5(var.error_html_path)
+  content_type  = "text/html; charset=utf-8"
+  cache_control = "public, max-age=300"
+
+  tags = { Name = "error-page" }
 }

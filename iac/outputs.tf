@@ -1,30 +1,8 @@
-output "live_color" {
-  description = "Color that the production listener sends traffic to."
-  value       = var.live_color
-}
-
-output "image_tags" {
-  description = "Image tag of each color service. The deploy pipeline reads this."
-  value = {
-    blue  = var.image_tag_blue
-    green = var.image_tag_green
-  }
-}
-
 output "regions" {
   value = {
     primary   = var.primary_region
     secondary = var.secondary_region
   }
-}
-
-output "maintenance_mode" {
-  description = "True when the production listener sends traffic to the maintenance page."
-  value       = var.maintenance_mode
-}
-
-output "maintenance_image_tag" {
-  value = var.maintenance_image_tag
 }
 
 output "maintenance_page_url" {
@@ -34,14 +12,6 @@ output "maintenance_page_url" {
 
 output "maintenance_bucket" {
   value = module.maintenance_page.bucket_name
-}
-
-output "maintenance_services" {
-  description = "Name of the maintenance ECS service in each region."
-  value = {
-    primary   = module.ecs_primary.maintenance_service_name
-    secondary = module.ecs_secondary.maintenance_service_name
-  }
 }
 
 output "site_url" {
@@ -54,7 +24,7 @@ output "cloudfront_domain_name" {
 }
 
 output "test_listener_urls" {
-  description = "Use these URLs to test the standby color on the ALB test listener."
+  description = "ALB test listener of each region (standby color). The certificate is for the site domain, so use curl --connect-to. See README section 6."
   value = {
     primary   = "https://${module.alb_primary.dns_name}:${var.test_listener_port}"
     secondary = "https://${module.alb_secondary.dns_name}:${var.test_listener_port}"
@@ -62,7 +32,7 @@ output "test_listener_urls" {
 }
 
 output "prod_listener_urls" {
-  description = "Production listener URLs of each ALB."
+  description = "ALB production listener of each region. The certificate is for the site domain, so use curl --connect-to."
   value = {
     primary   = "https://${module.alb_primary.dns_name}:${var.prod_listener_port}"
     secondary = "https://${module.alb_secondary.dns_name}:${var.prod_listener_port}"
@@ -76,58 +46,39 @@ output "alb_dns_names" {
   }
 }
 
-output "ecs_clusters" {
-  value = {
-    primary   = module.ecs_primary.cluster_name
-    secondary = module.ecs_secondary.cluster_name
-  }
+output "compute_platform" {
+  description = "ecs or eks. The same in both regions."
+  value       = var.compute_platform
 }
 
-output "ecs_services" {
-  description = "Service names per region and per color."
+output "clusters" {
+  description = "ECS or EKS cluster of each region."
   value = {
-    primary = {
-      blue  = module.ecs_primary.blue_service_name
-      green = module.ecs_primary.green_service_name
-    }
-    secondary = {
-      blue  = module.ecs_secondary.blue_service_name
-      green = module.ecs_secondary.green_service_name
-    }
+    primary   = one(concat(module.ecs_primary[*].cluster_name, module.eks_primary[*].cluster_name))
+    secondary = one(concat(module.ecs_secondary[*].cluster_name, module.eks_secondary[*].cluster_name))
   }
 }
 
 output "ecr_repository_urls" {
   value = {
-    primary   = module.ecr_primary.repository_url
-    secondary = module.ecr_secondary.repository_url
+    primary               = module.ecr_primary.repository_url
+    secondary             = module.ecr_secondary.repository_url
+    maintenance_primary   = module.ecr_maintenance_primary.repository_url
+    maintenance_secondary = module.ecr_maintenance_secondary.repository_url
   }
 }
 
 output "database_endpoints" {
+  description = "global_writer follows a failover by itself. The readers are local to each region."
   value = {
-    writer            = module.database.primary_endpoint
-    secondary         = module.database.secondary_endpoint
     global_writer     = module.database.global_writer_endpoint
+    reader_primary    = module.database.primary_reader_endpoint
+    reader_secondary  = module.database.secondary_reader_endpoint
     global_cluster_id = module.database.global_cluster_id
-    writer_host       = local.db_writer_host
     cluster_arns = {
       primary   = module.database.primary_cluster_arn
       secondary = module.database.secondary_cluster_arn
     }
-  }
-}
-
-output "db_writer_endpoint" {
-  description = "Host name the db.<domain> record points at. The failover script keeps it in sync."
-  value       = local.db_writer_host
-}
-
-output "db_hostnames" {
-  description = "Stable names the ECS tasks use."
-  value = {
-    primary   = "db.${var.domain_name}"
-    secondary = "db-secondary.${var.domain_name}"
   }
 }
 

@@ -93,12 +93,17 @@ resource "aws_route_table" "private" {
 
   vpc_id = aws_vpc.this.id
 
-  route {
-    cidr_block     = "0.0.0.0/0"
-    nat_gateway_id = aws_nat_gateway.this[count.index].id
-  }
-
   tags = { Name = "${var.name}-private-${count.index}" }
+}
+
+# Separate resource, because the root module adds the peering route to the same
+# tables. Inline routes would remove it.
+resource "aws_route" "private_nat" {
+  count = var.nat_gateway_count
+
+  route_table_id         = aws_route_table.private[count.index].id
+  destination_cidr_block = "0.0.0.0/0"
+  nat_gateway_id         = aws_nat_gateway.this[count.index].id
 }
 
 resource "aws_route_table_association" "private" {

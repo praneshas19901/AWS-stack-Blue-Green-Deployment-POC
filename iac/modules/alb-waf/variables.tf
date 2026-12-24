@@ -30,20 +30,15 @@ variable "test_listener_port" {
   default = 8443
 }
 
-variable "live_color" {
-  description = "blue or green. The production listener forwards to this color."
+variable "domain_name" {
+  description = "Site domain. The maintenance preview uses a name below it."
   type        = string
-
-  validation {
-    condition     = contains(["blue", "green"], var.live_color)
-    error_message = "live_color must be blue or green."
-  }
 }
 
-variable "maintenance_mode" {
-  description = "When true the production listener forwards to the maintenance target group."
-  type        = bool
-  default     = false
+variable "allowed_cidrs" {
+  description = "Networks that may reach both listeners directly."
+  type        = list(string)
+  default     = []
 }
 
 variable "maintenance_port" {

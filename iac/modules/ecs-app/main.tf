@@ -1,7 +1,5 @@
 data "aws_region" "current" {}
 
-data "aws_caller_identity" "current" {}
-
 locals {
   colors = {
     blue = {
@@ -92,16 +90,12 @@ resource "aws_iam_role_policy_attachment" "execution_managed" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-# The container reads the Aurora master password from Secrets Manager.
-# The wildcard covers an RDS managed secret in this region, for example the
-# secret of a cluster that became the writer after a failover.
+# ECS reads the database user and password from Secrets Manager and gives them
+# to the container. The secret is in the same region as the tasks.
 data "aws_iam_policy_document" "execution_extra" {
   statement {
-    actions = ["secretsmanager:GetSecretValue"]
-    resources = [
-      var.db_secret_arn,
-      "arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:rds!*",
-    ]
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [var.db_secret_arn]
   }
 }
 
@@ -118,6 +112,9 @@ resource "aws_iam_role" "task" {
 
 # ---------------------------------------------------------------------------
 # Task definitions, one per color
+# Terraform writes the template (size, variables, secrets). The deploy script
+# copies the newest revision, sets the image, and starts it. A change here
+# reaches the containers with the next deployment.
 # ---------------------------------------------------------------------------
 
 resource "aws_ecs_task_definition" "web" {
@@ -154,16 +151,20 @@ resource "aws_ecs_task_definition" "web" {
         { name = "PORT", value = tostring(var.app_port) },
         { name = "COLOR", value = each.key },
         { name = "AWS_REGION", value = data.aws_region.current.name },
-        { name = "DB_HOST", value = var.db_host },
+        { name = "DB_WRITER_HOST", value = var.db_writer_host },
+        { name = "DB_READER_HOST", value = var.db_reader_host },
         { name = "DB_PORT", value = tostring(var.db_port) },
         { name = "DB_NAME", value = var.db_name },
-        { name = "DB_USER", value = var.db_master_username },
-        { name = "DB_SECRET_ARN", value = var.db_secret_arn },
         { name = "REDIS_HOST", value = var.redis_host },
         { name = "REDIS_PORT", value = tostring(var.redis_port) },
         { name = "REDIS_TLS", value = var.redis_tls ? "true" : "false" },
         { name = "REDIS_KEY_PREFIX", value = "${var.name}-${each.key}:" },
         { name = "CACHE_TTL_SECONDS", value = tostring(var.cache_ttl_seconds) },
+      ]
+
+      secrets = [
+        { name = "DB_USER", valueFrom = "${var.db_secret_arn}:username::" },
+        { name = "DB_PASSWORD", valueFrom = "${var.db_secret_arn}:password::" },
       ]
 
       logConfiguration = {
@@ -228,12 +229,16 @@ resource "aws_ecs_service" "web" {
 
   lifecycle {
     # Auto scaling owns the task count after the first apply.
-    ignore_changes = [desired_count]
+    # scripts/bluegreen.sh owns the task definition revision (the image).
+    ignore_changes = [desired_count, task_definition]
   }
 
   tags = { Color = each.key }
 
-  depends_on = [aws_iam_role_policy.execution_extra]
+  depends_on = [
+    aws_iam_role_policy.execution_extra,
+    aws_iam_role_policy_attachment.execution_managed,
+  ]
 }
 
 # ---------------------------------------------------------------------------
@@ -355,7 +360,14 @@ resource "aws_ecs_service" "maintenance" {
     container_port   = var.maintenance_port
   }
 
+  lifecycle {
+    # scripts/maintenance.sh publish owns the revision (the image).
+    ignore_changes = [task_definition]
+  }
+
   tags = { Color = "maintenance" }
+
+  depends_on = [aws_iam_role_policy_attachment.execution_managed]
 }
 
 # ---------------------------------------------------------------------------

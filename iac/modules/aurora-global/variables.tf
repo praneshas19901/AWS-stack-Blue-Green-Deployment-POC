@@ -68,3 +68,14 @@ variable "replication_lag_alarm_ms" {
   type        = number
   default     = 2000
 }
+
+variable "secondary_region" {
+  description = "Region that gets a copy of the master secret."
+  type        = string
+}
+
+variable "master_password_version" {
+  description = "Raise this number to create and apply a new master password."
+  type        = number
+  default     = 1
+}

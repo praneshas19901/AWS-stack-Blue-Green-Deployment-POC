@@ -1,0 +1,8 @@
+# scripts/platform-eks.sh fills in the values in double braces in this directory.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{NAMESPACE}}
+  labels:
+    # A new pod counts as ready only when the ALB says that it is healthy.
+    elbv2.k8s.aws/pod-readiness-gate-inject: enabled

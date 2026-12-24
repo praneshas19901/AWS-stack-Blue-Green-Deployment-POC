@@ -11,10 +11,11 @@ locals {
   # origins, so the ALB certificate must match these names.
   primary_origin_host   = "origin-primary.${var.domain_name}"
   secondary_origin_host = "origin-secondary.${var.domain_name}"
+  active_origin_host    = "origin-active.${var.domain_name}"
 
-  # Stable database names. A failover moves the writer record, so the tasks
-  # never need a new host name.
-  db_writer_host = var.db_writer_endpoint_override != "" ? var.db_writer_endpoint_override : module.database.primary_endpoint
+  # The container images start with this tag. It does not exist in ECR. The
+  # deploy scripts replace it, and Terraform ignores the change.
+  initial_image_tag = "bootstrap"
 }
 
 # ---------------------------------------------------------------------------
@@ -38,6 +39,49 @@ module "network_secondary" {
   name              = "${local.name}-secondary"
   cidr_block        = var.secondary_vpc_cidr
   nat_gateway_count = var.nat_gateway_count
+}
+
+# ---------------------------------------------------------------------------
+# Peering between the two VPCs. The tasks of one region reach the Aurora writer
+# of the other region over it. The two CIDR blocks must not overlap.
+# ---------------------------------------------------------------------------
+
+resource "aws_vpc_peering_connection" "regions" {
+  provider = aws.primary
+
+  vpc_id      = module.network_primary.vpc_id
+  peer_vpc_id = module.network_secondary.vpc_id
+  peer_region = var.secondary_region
+  auto_accept = false
+
+  tags = { Name = "${local.name}-regions" }
+}
+
+resource "aws_vpc_peering_connection_accepter" "regions" {
+  provider = aws.secondary
+
+  vpc_peering_connection_id = aws_vpc_peering_connection.regions.id
+  auto_accept               = true
+
+  tags = { Name = "${local.name}-regions" }
+}
+
+resource "aws_route" "primary_to_secondary" {
+  provider = aws.primary
+  count    = var.nat_gateway_count
+
+  route_table_id            = module.network_primary.private_route_table_ids[count.index]
+  destination_cidr_block    = var.secondary_vpc_cidr
+  vpc_peering_connection_id = aws_vpc_peering_connection_accepter.regions.vpc_peering_connection_id
+}
+
+resource "aws_route" "secondary_to_primary" {
+  provider = aws.secondary
+  count    = var.nat_gateway_count
+
+  route_table_id            = module.network_secondary.private_route_table_ids[count.index]
+  destination_cidr_block    = var.primary_vpc_cidr
+  vpc_peering_connection_id = aws_vpc_peering_connection_accepter.regions.vpc_peering_connection_id
 }
 
 # ---------------------------------------------------------------------------
@@ -97,6 +141,8 @@ module "database" {
   secondary_private_subnet_ids = module.network_secondary.private_subnet_ids
   primary_vpc_id               = module.network_primary.vpc_id
   secondary_vpc_id             = module.network_secondary.vpc_id
+  secondary_region             = var.secondary_region
+  master_password_version      = var.db_master_password_version
 }
 
 # ---------------------------------------------------------------------------
@@ -142,11 +188,11 @@ module "alb_primary" {
   public_subnet_ids   = module.network_primary.public_subnet_ids
   certificate_arn     = module.acm_primary.certificate_arn
   app_port            = var.app_port
-  live_color          = var.live_color
-  maintenance_mode    = var.maintenance_mode
   maintenance_port    = var.maintenance_port
   prod_listener_port  = var.prod_listener_port
   test_listener_port  = var.test_listener_port
+  domain_name         = var.domain_name
+  allowed_cidrs       = var.alb_allowed_cidrs
   deletion_protection = var.enable_deletion_protection
 }
 
@@ -159,86 +205,12 @@ module "alb_secondary" {
   public_subnet_ids   = module.network_secondary.public_subnet_ids
   certificate_arn     = module.acm_secondary.certificate_arn
   app_port            = var.app_port
-  live_color          = var.live_color
-  maintenance_mode    = var.maintenance_mode
   maintenance_port    = var.maintenance_port
   prod_listener_port  = var.prod_listener_port
   test_listener_port  = var.test_listener_port
+  domain_name         = var.domain_name
+  allowed_cidrs       = var.alb_allowed_cidrs
   deletion_protection = var.enable_deletion_protection
-}
-
-# ---------------------------------------------------------------------------
-# ECS clusters and the blue and green services (per region)
-# ---------------------------------------------------------------------------
-
-module "ecs_primary" {
-  source    = "./modules/ecs-app"
-  providers = { aws = aws.primary }
-
-  name                         = "${local.name}-primary"
-  cluster_name                 = "${local.name}-primary"
-  region                       = var.primary_region
-  vpc_id                       = module.network_primary.vpc_id
-  private_subnet_ids           = module.network_primary.private_subnet_ids
-  alb_security_group_id        = module.alb_primary.security_group_id
-  blue_target_group_arn        = module.alb_primary.blue_target_group_arn
-  green_target_group_arn       = module.alb_primary.green_target_group_arn
-  image_blue                   = "${module.ecr_primary.repository_url}:${var.image_tag_blue}"
-  image_green                  = "${module.ecr_primary.repository_url}:${var.image_tag_green}"
-  app_port                     = var.app_port
-  task_cpu                     = var.ecs_task_cpu
-  task_memory                  = var.ecs_task_memory
-  min_tasks                    = var.ecs_min_tasks
-  max_tasks                    = var.ecs_max_tasks
-  cpu_target_utilization       = var.ecs_cpu_target_utilization
-  db_host                      = "db.${var.domain_name}"
-  db_port                      = module.database.port
-  db_name                      = var.db_name
-  db_master_username           = var.db_master_username
-  db_secret_arn                = module.database.master_user_secret_arn
-  redis_host                   = module.cache_primary.primary_endpoint
-  redis_port                   = module.cache_primary.port
-  redis_tls                    = true
-  cache_ttl_seconds            = var.cache_ttl_seconds
-  maintenance_image            = "${module.ecr_primary.repository_url}:${var.maintenance_image_tag}"
-  maintenance_target_group_arn = module.alb_primary.maintenance_target_group_arn
-  maintenance_port             = var.maintenance_port
-  log_retention_days           = var.log_retention_days
-}
-
-module "ecs_secondary" {
-  source    = "./modules/ecs-app"
-  providers = { aws = aws.secondary }
-
-  name                         = "${local.name}-secondary"
-  cluster_name                 = "${local.name}-secondary"
-  region                       = var.secondary_region
-  vpc_id                       = module.network_secondary.vpc_id
-  private_subnet_ids           = module.network_secondary.private_subnet_ids
-  alb_security_group_id        = module.alb_secondary.security_group_id
-  blue_target_group_arn        = module.alb_secondary.blue_target_group_arn
-  green_target_group_arn       = module.alb_secondary.green_target_group_arn
-  image_blue                   = "${module.ecr_secondary.repository_url}:${var.image_tag_blue}"
-  image_green                  = "${module.ecr_secondary.repository_url}:${var.image_tag_green}"
-  app_port                     = var.app_port
-  task_cpu                     = var.ecs_task_cpu
-  task_memory                  = var.ecs_task_memory
-  min_tasks                    = var.ecs_min_tasks
-  max_tasks                    = var.ecs_max_tasks
-  cpu_target_utilization       = var.ecs_cpu_target_utilization
-  db_host                      = "db-secondary.${var.domain_name}"
-  db_port                      = module.database.port
-  db_name                      = var.db_name
-  db_master_username           = var.db_master_username
-  db_secret_arn                = module.database.master_user_secret_arn
-  redis_host                   = module.cache_secondary.primary_endpoint
-  redis_port                   = module.cache_secondary.port
-  redis_tls                    = true
-  cache_ttl_seconds            = var.cache_ttl_seconds
-  maintenance_image            = "${module.ecr_secondary.repository_url}:${var.maintenance_image_tag}"
-  maintenance_target_group_arn = module.alb_secondary.maintenance_target_group_arn
-  maintenance_port             = var.maintenance_port
-  log_retention_days           = var.log_retention_days
 }
 
 # ---------------------------------------------------------------------------
@@ -259,8 +231,25 @@ module "ecr_secondary" {
   name = local.name
 }
 
+# The maintenance page has its own repositories, so the image lifecycle of the
+# application never deletes it.
+module "ecr_maintenance_primary" {
+  source    = "./modules/ecr"
+  providers = { aws = aws.primary }
+
+  name = "${local.name}-maintenance"
+}
+
+module "ecr_maintenance_secondary" {
+  source    = "./modules/ecr"
+  providers = { aws = aws.secondary }
+
+  name = "${local.name}-maintenance"
+}
+
 # ---------------------------------------------------------------------------
-# Static web app: S3 bucket with the maintenance page (S3 static website)
+# Static web app: S3 bucket with a copy of the maintenance page and the error
+# page that CloudFront shows when no region can answer
 # ---------------------------------------------------------------------------
 
 module "maintenance_page" {
@@ -269,6 +258,7 @@ module "maintenance_page" {
 
   name            = local.name
   index_html_path = "${path.root}/../${var.maintenance_page_path}"
+  error_html_path = "${path.root}/../app/error.html"
 }
 
 # ---------------------------------------------------------------------------
@@ -284,14 +274,15 @@ module "cdn" {
   certificate_arn         = module.acm_cdn.certificate_arn
   primary_origin_domain   = local.primary_origin_host
   secondary_origin_domain = local.secondary_origin_host
-  log_retention_days      = var.log_retention_days
+  active_origin_domain    = local.active_origin_host
+  error_page_domain       = module.maintenance_page.bucket_regional_domain_name
+  error_page_path         = module.maintenance_page.error_page_path
 }
 
 # ---------------------------------------------------------------------------
 # DNS
 #   origin-primary / origin-secondary: ALB of each region
-#   db: current Aurora writer (moved by scripts/db-failover.sh)
-#   db-secondary: local reader of region 2
+#   origin-active: region 1, or region 2 while region 1 fails its health check
 #   site: CloudFront
 # ---------------------------------------------------------------------------
 
@@ -305,7 +296,7 @@ resource "aws_route53_record" "origin_primary" {
   alias {
     name                   = module.alb_primary.dns_name
     zone_id                = module.alb_primary.zone_id
-    evaluate_target_health = true
+    evaluate_target_health = false
   }
 }
 
@@ -319,29 +310,64 @@ resource "aws_route53_record" "origin_secondary" {
   alias {
     name                   = module.alb_secondary.dns_name
     zone_id                = module.alb_secondary.zone_id
-    evaluate_target_health = true
+    evaluate_target_health = false
   }
 }
 
-# Short TTL so a failover moves the writer in about one minute.
-resource "aws_route53_record" "db_writer" {
+# CloudFront origin groups accept only GET, HEAD and OPTIONS. The /api/* paths
+# need every method, so they use this name, which fails over in DNS.
+# The check reads the production listener. A broken standby color does not
+# change it, which is why the records do not use evaluate_target_health.
+resource "aws_route53_health_check" "primary" {
   provider = aws.primary
 
-  zone_id = var.hosted_zone_id
-  name    = "db.${var.domain_name}"
-  type    = "CNAME"
-  ttl     = 60
-  records = [local.db_writer_host]
+  fqdn              = local.primary_origin_host
+  type              = "HTTPS"
+  port              = var.prod_listener_port
+  resource_path     = "/health"
+  request_interval  = 10
+  failure_threshold = 3
+
+  tags = { Name = "${local.name}-primary" }
 }
 
-resource "aws_route53_record" "db_secondary" {
+resource "aws_route53_record" "origin_active_primary" {
   provider = aws.primary
 
-  zone_id = var.hosted_zone_id
-  name    = "db-secondary.${var.domain_name}"
-  type    = "CNAME"
-  ttl     = 60
-  records = [module.database.secondary_endpoint]
+  zone_id         = var.hosted_zone_id
+  name            = local.active_origin_host
+  type            = "A"
+  set_identifier  = "primary"
+  health_check_id = aws_route53_health_check.primary.id
+
+  failover_routing_policy {
+    type = "PRIMARY"
+  }
+
+  alias {
+    name                   = module.alb_primary.dns_name
+    zone_id                = module.alb_primary.zone_id
+    evaluate_target_health = false
+  }
+}
+
+resource "aws_route53_record" "origin_active_secondary" {
+  provider = aws.primary
+
+  zone_id        = var.hosted_zone_id
+  name           = local.active_origin_host
+  type           = "A"
+  set_identifier = "secondary"
+
+  failover_routing_policy {
+    type = "SECONDARY"
+  }
+
+  alias {
+    name                   = module.alb_secondary.dns_name
+    zone_id                = module.alb_secondary.zone_id
+    evaluate_target_health = false
+  }
 }
 
 resource "aws_route53_record" "site" {
@@ -350,6 +376,21 @@ resource "aws_route53_record" "site" {
   zone_id = var.hosted_zone_id
   name    = var.domain_name
   type    = "A"
+
+  alias {
+    name                   = module.cdn.domain_name
+    zone_id                = module.cdn.hosted_zone_id
+    evaluate_target_health = false
+  }
+}
+
+# The distribution has IPv6 on, so the site name needs an AAAA record too.
+resource "aws_route53_record" "site_ipv6" {
+  provider = aws.primary
+
+  zone_id = var.hosted_zone_id
+  name    = var.domain_name
+  type    = "AAAA"
 
   alias {
     name                   = module.cdn.domain_name
