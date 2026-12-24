@@ -542,16 +542,3 @@ To lower the bill:
 | DNS points at the wrong database | Run `iac:apply`; it keeps the current `db_writer_endpoint_override` |
 
 ---
-
-## 15. What is not checked here
-
-The Terraform passes `terraform fmt -check` and `terraform validate`, and the
-scripts pass a syntax check. The stack was not applied to a real AWS account.
-Plan-time and API-time details may need a small change on the first run, for
-example:
-
-- the Aurora engine version in your account,
-- the `AuroraGlobalDBReplicationLag` metric dimensions,
-- the ElastiCache node type and engine version in your region,
-- CloudFront error responses and the ALB maintenance switch,
-- the failover timing of your Aurora global cluster.
